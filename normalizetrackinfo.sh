@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Version 1.5.3-single
+# Version 1.6.0-single
 #
 # Single-file MKV metadata normalization, intended to be called from
 # Tdarr (or anything else that passes one file at a time).
@@ -12,6 +12,21 @@
 #   1  ffprobe or mkvpropedit failed
 #   2  bad arguments / file not found
 #   3  required program missing
+#
+# 1.6.0-single:
+#   - All track naming (audio and subtitles) now comes from the shared track
+#     naming block, which is identical in every script (see
+#     track-naming.sh). This script, convertsub.sh and eac3convertsingle.sh
+#     therefore produce the same title for the same track and never rename
+#     each other's work. check-naming.sh verifies the blocks match.
+#   - Named audio commentary is now rebuilt like eac3convertsingle does:
+#     "<Lang> <title as written> <Codec> <Channels>". Before, the old title
+#     was kept as it was, with no codec or channels added.
+#   - Channel names follow eac3convertsingle: 3.0, 4.0, 5.0 and 6.1 instead
+#     of "3ch", "4ch", "5ch" and "7ch".
+#   - The Matroska commentary flag is read for audio and subtitles: a track
+#     flagged as commentary gets a commentary title even if its title does
+#     not say so.
 #
 # 1.5.3-single:
 #   - Undefined-language (und) audio/subtitle tracks are no longer retagged
@@ -66,20 +81,17 @@
 #   - Ignore ffprobe video streams marked as attached_pic.
 #   - Subtitle naming mirrors convertsub 1.2.2.
 #
-# Note: keep is_sdh(), is_commentary(), commentary_role_label() and
-# commentary_names() in sync with convertsub and the batch script if you
-# want all of them to behave identically.
+# Note: the naming block is shared. Edit track-naming.sh, copy the block into
+# every script, and run check-naming.sh. Other scripts that name tracks must
+# use the same block or they will fight this one.
 
 FFMPEG="${FFMPEG:-/usr/bin}"
 MKVPROPEDIT="${MKVPROPEDIT:-/usr/bin/mkvpropedit}"
-# Name used for tracks whose language tag is undefined (und) and whose
-# title does not name another language. The tag itself is left as "und".
-UND_LABEL="English (und)"
-
-# 1 = distinguish DTS / DTS-HD MA / DTS-HD HRA / DTS:X and TrueHD Atmos
-# 0 = old behavior ("DTS", "Dolby TrueHD")
-# Changing this re-titles existing tracks the next time they are processed.
-AUDIO_PROFILE_DETAIL=1
+# UND_LABEL (name for undefined-language tracks, default "English (und)") and
+# AUDIO_PROFILE_DETAIL (1 = DTS-HD MA / HRA / DTS:X and TrueHD Atmos names,
+# 0 = plain "DTS" / "Dolby TrueHD") live in the shared naming block below and
+# can be overridden with environment variables. Changing either re-titles
+# existing tracks the next time they are processed.
 
 # --- Argument handling ---
 if [[ -z "$1" ]]; then
@@ -111,53 +123,59 @@ if ! command -v jq >/dev/null 2>&1; then
 fi
 
 # --- Helper functions ---
-codec_name() {
-    case "$1" in
-        eac3)      echo "Dolby Digital Plus" ;;
-        ac3)       echo "Dolby Digital" ;;
-        truehd)    echo "Dolby TrueHD" ;;
-        dts)       echo "DTS" ;;
-        aac)       echo "AAC" ;;
-        opus)      echo "Opus" ;;
-        flac)      echo "FLAC" ;;
-        pcm*)      echo "PCM" ;;
-        vorbis)    echo "Vorbis" ;;
-        *)         echo "${1^^}" ;;
-    esac
+# --- Shared track naming rules (identical in every script) ---
+
+# >>> TRACK NAMING BLOCK v1 >>>
+# Shared track-naming rules. This block is IDENTICAL in every script that
+# names tracks (convertsub.sh, mkv_metadata_normalize_single.sh,
+# eac3convertsingle.sh, audiocleanupsingle.sh), so the scripts never rename
+# each other's work. track-naming.sh is the source of truth: after editing
+# it, copy the block into the scripts and run check-naming.sh.
+#
+# <Lang> is the language name, or UND_LABEL for an undefined (und) language.
+#
+#   Audio     <Lang> <Codec> <Channels>
+#             <Lang> [<Role> ]Commentary <Codec> <Channels>
+#             <Lang> <named commentary title as written> <Codec> <Channels>
+#   Subtitle  <Lang>
+#             <Lang> [<Role> ]Commentary[ - <Names>]
+#             either of the above followed by " SDH" and/or " (Forced)"
+#
+# Callers pass the flags they read from the file (commentary, hearing
+# impaired, forced). A track whose language is undefined but whose title
+# names another language is "foreign" (TL_FOREIGN=1): callers leave its
+# language tag and title alone.
+
+UND_LABEL="${UND_LABEL:-English (und)}"
+
+# 1 = distinguish DTS / DTS-HD MA / DTS-HD HRA / DTS:X and TrueHD Atmos
+# 0 = plain "DTS" / "Dolby TrueHD"
+AUDIO_PROFILE_DETAIL="${AUDIO_PROFILE_DETAIL:-1}"
+
+# Trim leading/trailing whitespace without xargs (which breaks on quotes).
+trim_whitespace() {
+    local value="$1"
+
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+
+    printf '%s' "$value"
 }
 
-# Audio codec display name, using the ffprobe profile where it adds
-# information (Atmos, DTS-HD variants).
-audio_codec_display() {
-    local codec="$1"
-    local profile="$2"
-
-    # E-AC-3 Atmos (always on, as in earlier versions).
-    case "$codec|$profile" in
-        "eac3|"*"Atmos"*) echo "Dolby Digital Plus Atmos"; return ;;
-    esac
-
-    if [[ "$AUDIO_PROFILE_DETAIL" -eq 1 ]]; then
-        case "$codec|$profile" in
-            "truehd|"*"Atmos"*)   echo "Dolby TrueHD Atmos"; return ;;
-            "dts|"*"DTS:X"*)      echo "DTS:X"; return ;;
-            "dts|"*"DTS-HD MA"*)  echo "DTS-HD MA"; return ;;
-            "dts|"*"DTS-HD HRA"*) echo "DTS-HD HRA"; return ;;
-        esac
-    fi
-
-    codec_name "$codec"
+# Lowercase, replace every non-alphanumeric character with a space, and
+# pad with spaces so whole-word matching is a simple substring test.
+# "Director's Commentary" -> " director s commentary "
+norm_words() {
+    local s="${1,,}"
+    s="${s//[^[:alnum:]]/ }"
+    printf ' %s ' "$s"
 }
 
-channel_name() {
-    case "$1" in
-        1)       echo "Mono" ;;
-        2)       echo "Stereo" ;;
-        6)       echo "5.1" ;;
-        8)       echo "7.1" ;;
-        0|"")    echo "" ;;
-        *)       echo "${1}ch" ;;
-    esac
+# has_word "<title>" "<word>"  -> success if <word> is a whole word.
+has_word() {
+    local n
+    n="$(norm_words "$1")"
+    [[ "$n" == *" $2 "* ]]
 }
 
 language_name() {
@@ -212,52 +230,57 @@ language_name() {
     esac
 }
 
-video_codec_name() {
+channel_name() {
     case "$1" in
-        av1)         echo "AV1" ;;
-        hevc)        echo "HEVC" ;;
-        h264)        echo "H.264" ;;
-        h265)        echo "H.265" ;;
-        vp9)         echo "VP9" ;;
-        vp8)         echo "VP8" ;;
-        vc1)         echo "VC-1" ;;
-        mpeg2video)  echo "MPEG-2" ;;
-        mpeg4)       echo "MPEG-4" ;;
-        msvideo1)    echo "MS Video 1" ;;
-        theora)      echo "Theora" ;;
-        *)           echo "${1^^}" ;;
+        1)       echo "Mono" ;;
+        2)       echo "Stereo" ;;
+        3)       echo "3.0" ;;
+        4)       echo "4.0" ;;
+        5)       echo "5.0" ;;
+        6)       echo "5.1" ;;
+        7)       echo "6.1" ;;
+        8)       echo "7.1" ;;
+        0|"")    echo "" ;;
+        *)       echo "${1}ch" ;;
     esac
 }
 
-# Safely trim leading and trailing whitespace.
-# Unlike xargs, this does not interpret quotes, apostrophes,
-# backslashes, or other characters in metadata.
-trim_whitespace() {
-    local value="$1"
-
-    # Remove leading whitespace
-    value="${value#"${value%%[![:space:]]*}"}"
-
-    # Remove trailing whitespace
-    value="${value%"${value##*[![:space:]]}"}"
-
-    printf '%s' "$value"
+codec_name() {
+    case "$1" in
+        eac3)      echo "Dolby Digital Plus" ;;
+        ac3)       echo "Dolby Digital" ;;
+        truehd)    echo "Dolby TrueHD" ;;
+        dts)       echo "DTS" ;;
+        aac)       echo "AAC" ;;
+        opus)      echo "Opus" ;;
+        flac)      echo "FLAC" ;;
+        pcm*)      echo "PCM" ;;
+        vorbis)    echo "Vorbis" ;;
+        *)         echo "${1^^}" ;;
+    esac
 }
 
-# Lowercase, replace every non-alphanumeric character with a space, and
-# pad with spaces so whole-word matching is a simple substring test.
-# "Director's Commentary" -> " director s commentary "
-norm_words() {
-    local s="${1,,}"
-    s="${s//[^[:alnum:]]/ }"
-    printf ' %s ' "$s"
-}
+# Audio codec display name, using the ffprobe profile where it adds
+# information (Atmos, DTS-HD variants).
+audio_codec_display() {
+    local codec="$1"
+    local profile="${2:-}"
 
-# has_word "<title>" "<word>"  -> success if <word> is a whole word.
-has_word() {
-    local n
-    n="$(norm_words "$1")"
-    [[ "$n" == *" $2 "* ]]
+    # E-AC-3 Atmos (always on).
+    case "$codec|$profile" in
+        "eac3|"*"Atmos"*) echo "Dolby Digital Plus Atmos"; return ;;
+    esac
+
+    if [[ "$AUDIO_PROFILE_DETAIL" -eq 1 ]]; then
+        case "$codec|$profile" in
+            "truehd|"*"Atmos"*)   echo "Dolby TrueHD Atmos"; return ;;
+            "dts|"*"DTS:X"*)      echo "DTS:X"; return ;;
+            "dts|"*"DTS-HD MA"*)  echo "DTS-HD MA"; return ;;
+            "dts|"*"DTS-HD HRA"*) echo "DTS-HD HRA"; return ;;
+        esac
+    fi
+
+    codec_name "$codec"
 }
 
 # Guess a language from words in a track title, for tracks whose language
@@ -302,6 +325,39 @@ infer_lang_from_title() {
     done
 
     return 0
+}
+
+# resolve_track_language "<language tag>" "<title>"
+#
+# Sets (globals, so it can be called without a subshell):
+#   TL_DISPLAY   language label used in the title
+#   TL_FOREIGN   1 if the tag is undefined but the title names another
+#                language (callers leave such a track alone)
+#   TL_INFERRED  the language named by the title, if any
+#
+# A defined tag gives its language name. An undefined tag (und or empty)
+# gives UND_LABEL, so you can see the track was never tagged English; the
+# tag itself is never rewritten.
+resolve_track_language() {
+    local lang="${1,,}"
+    local title="$2"
+    local base="${lang%%[-_]*}"
+
+    TL_FOREIGN=0
+    TL_INFERRED=""
+
+    if [[ -z "$base" || "$base" == "und" ]]; then
+        TL_INFERRED="$(infer_lang_from_title "$title")"
+
+        if [[ -n "$TL_INFERRED" && "$TL_INFERRED" != "English" ]]; then
+            TL_FOREIGN=1
+            TL_DISPLAY="$TL_INFERRED"
+        else
+            TL_DISPLAY="$UND_LABEL"
+        fi
+    else
+        TL_DISPLAY="$(language_name "$lang")"
+    fi
 }
 
 # Determine whether a subtitle is SDH/CC/HI (whole words only, so
@@ -394,31 +450,41 @@ commentary_role_label() {
     printf '%sCommentary' "$role_str"
 }
 
-# Prints whatever is left of a commentary title after removing language,
-# role, SDH and boilerplate words, i.e. the person's name(s).
+# Prints whatever is left of a commentary title after removing the track's
+# own language label, role, SDH and boilerplate words, i.e. the person's
+# name(s).
 #   "Commentary by Director Harold Remis"            -> "Harold Remis"
 #   "Commentary with Harold Ramis and Judd Apatow"   -> "Harold Ramis and Judd Apatow"
 #   "English Director Commentary"                    -> ""
 #
-# commentary_names "<title>" [audio]
+# commentary_names "<title>" [audio 0/1] ["<language label>"]
 #   audio=1 additionally ignores codec and channel words, so a title this
-#   script generated earlier ("English Commentary Dolby Digital Stereo")
-#   is not mistaken for a named commentary.
+#   family of scripts generated earlier ("English Commentary Dolby Digital
+#   Stereo") is not mistaken for a named commentary.
+#   The language label ("English (und)", "Japanese", ...) is the track's own;
+#   only its words are removed, so a name like "Mark French" survives on an
+#   English track.
 commentary_names() {
     local title="$1"
     local audio="${2:-0}"
-    local t w lw core
+    local lang_disp="${3:-}"
+    local t w lw core own
     local words=()
     local out=()
     # Kept in a variable: a literal "}" inside the bracket expression
     # would otherwise terminate the ${...//.../...} expansion early.
     local seps='[][(){}:,;]'
 
+    # Words of the track's own language label, e.g. "English (und)" ->
+    # english, und (plus "eng").
+    own="$(norm_words "$lang_disp") und "
+    [[ "$own" == *" english "* ]] && own+="eng "
+
     # Brackets and similar become spaces; hyphens inside names survive.
     t="${title//$seps/ }"
     read -ra words <<< "$t"
 
-    for w in "${words[@]}"; do
+    for w in ${words[@]+"${words[@]}"}; do
         # Keep "&" as a connector between names.
         if [[ "$w" == "&" ]]; then
             out+=("&")
@@ -433,15 +499,17 @@ commentary_names() {
         # Punctuation-only tokens such as "-" are dropped.
         [[ -z "$core" ]] && continue
 
+        # The track's own language label.
+        [[ "$own" == *" $core "* ]] && continue
+
         case "$core" in
-            english|eng|japanese|chinese|korean|french|spanish|german|\
-            italian|russian|portuguese|audio|cut|track|commentary|commentaries|\
-            commentator|commentators|comments|by|with|featuring|feat|the|\
+            audio|track|cut|commentary|commentaries|commentator|\
+            commentators|comments|by|with|featuring|feat|the|\
             forced|default|subtitle|subtitles|sub|subs|pgs|\
             director|directors|cast|producer|producers|writer|writers|\
             screenwriter|screenwriters|filmmaker|filmmakers|composer|\
             composers|cinematographer|cinematographers|editor|editors|\
-            sdh|cc|hi|hearing|impaired|deaf|closed|caption|captions|und)
+            sdh|cc|hi|hearing|impaired|deaf|closed|caption|captions)
                 continue ;;
         esac
 
@@ -471,7 +539,144 @@ commentary_names() {
         fi
     done
 
-    printf '%s' "${out[*]}"
+    printf '%s' "${out[*]:-}"
+}
+
+# build_audio_title "<current title>" "<language label>" "<codec label>" \
+#                   "<channel label>" [commentary flag 0/1]
+#
+# The current title is reduced to its "core" by stripping a leading
+# language label and trailing codec/channel text (from this family of
+# scripts or another tool), so running any script twice, or running the
+# scripts in any order, gives the same title.
+#
+#   * Commentary that carries a name is kept as written:
+#       "Commentary by Director Harold Remis"
+#           -> "<Lang> Commentary by Director Harold Remis <Codec> <Ch>"
+#       "Director Commentary - Harold Remis"
+#           -> "<Lang> Director Commentary - Harold Remis <Codec> <Ch>"
+#   * Unnamed commentary becomes "<Lang> [Role] Commentary <Codec> <Ch>".
+#   * A track flagged as commentary whose title does not say so becomes
+#     "<Lang> Commentary[ - <Names>] <Codec> <Ch>".
+#   * Everything else becomes "<Lang> <Codec> <Ch>".
+build_audio_title() {
+    local title="$1" lang_disp="$2" codec_disp="$3" ch_disp="$4"
+    local comment_flag="${5:-0}"
+    local core pfx alt suffix_re codec_re ch_re names result
+
+    codec_re='(Dolby[[:space:]]+(Digital([[:space:]]+Plus)?|TrueHD)([[:space:]]+Atmos)?|DTS(-HD[[:space:]]+(MA|HRA)|:X)?|AAC|Opus|FLAC|PCM|Vorbis|MP[23])'
+    ch_re='(Mono|Stereo|[0-9]+\.[0-9]|[0-9]+ch)'
+    suffix_re="^(.*[^[:space:]])[[:space:]]+(${codec_re}([[:space:]]+${ch_re})?|${ch_re})\$"
+
+    core="$(trim_whitespace "$title")"
+
+    shopt -s nocasematch
+
+    pfx="${lang_disp} "
+    if [[ "${core,,}" == "${pfx,,}"* ]]; then
+        core="$(trim_whitespace "${core:${#pfx}}")"
+    elif [[ "$lang_disp" == *" ("* ]]; then
+        # e.g. "English (und)": also accept a plain "English " prefix.
+        alt="${lang_disp%% (*} "
+        if [[ "${core,,}" == "${alt,,}"* ]]; then
+            core="$(trim_whitespace "${core:${#alt}}")"
+        fi
+    fi
+
+    # Strip codec/channel suffixes repeatedly: the pattern is greedy, so
+    # "... DTS-HD MA 5.1" loses "5.1" first and "DTS-HD MA" on the next
+    # pass. The current codec label is also stripped literally, which
+    # covers codec names the pattern does not know.
+    while :; do
+        if [[ "$core" =~ $suffix_re ]]; then
+            core="$(trim_whitespace "${BASH_REMATCH[1]}")"
+        elif [[ -n "$codec_disp" && "${core,,}" == *" ${codec_disp,,}" ]]; then
+            core="$(trim_whitespace "${core:0:$(( ${#core} - ${#codec_disp} - 1 ))}")"
+        else
+            break
+        fi
+    done
+
+    shopt -u nocasematch
+
+    if is_commentary "$core"; then
+        names="$(commentary_names "$core" 1 "$lang_disp")"
+
+        if [[ -n "$names" ]]; then
+            result="$lang_disp $core $codec_disp $ch_disp"
+        else
+            result="$lang_disp $(commentary_role_label "$core") $codec_disp $ch_disp"
+        fi
+    elif [[ "$comment_flag" == "1" ]]; then
+        # Flagged as commentary in the file, but the title does not say so.
+        names="$(commentary_names "$core" 1 "$lang_disp")"
+
+        if [[ -n "$names" ]]; then
+            result="$lang_disp Commentary - $names $codec_disp $ch_disp"
+        else
+            result="$lang_disp Commentary $codec_disp $ch_disp"
+        fi
+    else
+        result="$lang_disp $codec_disp $ch_disp"
+    fi
+
+    trim_whitespace "$result"
+}
+
+# build_subtitle_title "<current title>" "<language label>" \
+#                      "<hearing impaired flag 0/1>" "<forced flag 0/1>" \
+#                      [commentary flag 0/1]
+#
+#   English
+#   English Commentary
+#   English Director & Cast Commentary - Harold Remis
+#   English SDH
+#   English Commentary SDH
+#   English (Forced)
+build_subtitle_title() {
+    local title="$1" lang_disp="$2" hearing="$3" forced="$4"
+    local comment_flag="${5:-0}"
+    local result names
+
+    if is_commentary "$title" || [[ "$comment_flag" == "1" ]]; then
+        result="$lang_disp $(commentary_role_label "$title")"
+
+        names="$(commentary_names "$title" 0 "$lang_disp")"
+        if [[ -n "$names" ]]; then
+            result+=" - $names"
+        fi
+    else
+        result="$lang_disp"
+    fi
+
+    # Preserve SDH/CC/HI designation.
+    if is_sdh "$title" "$hearing"; then
+        result+=" SDH"
+    fi
+
+    if [[ "$forced" == "1" ]]; then
+        result+=" (Forced)"
+    fi
+
+    trim_whitespace "$result"
+}
+# <<< TRACK NAMING BLOCK v1 <<<
+
+video_codec_name() {
+    case "$1" in
+        av1)         echo "AV1" ;;
+        hevc)        echo "HEVC" ;;
+        h264)        echo "H.264" ;;
+        h265)        echo "H.265" ;;
+        vp9)         echo "VP9" ;;
+        vp8)         echo "VP8" ;;
+        vc1)         echo "VC-1" ;;
+        mpeg2video)  echo "MPEG-2" ;;
+        mpeg4)       echo "MPEG-4" ;;
+        msvideo1)    echo "MS Video 1" ;;
+        theora)      echo "Theora" ;;
+        *)           echo "${1^^}" ;;
+    esac
 }
 
 # jq over the ffprobe JSON.
@@ -546,6 +751,10 @@ mapfile -t forced_flags < <(
 
 mapfile -t hearing_flags < <(
     jqs -r '.streams[] | (.disposition.hearing_impaired // 0)'
+)
+
+mapfile -t comment_flags < <(
+    jqs -r '.streams[] | (.disposition.comment // 0)'
 )
 
 mapfile -t channels < <(
@@ -742,58 +951,25 @@ for ((i=0;i<${#types[@]};i++)); do
         lang="${languages_audio[$audio_num]}"
         old_title="$(trim_whitespace "${titles_audio[$audio_num]}")"
         profile="${profiles_audio[$audio_num]}"
-        und_track=0
 
-        if [[ "$lang" == "und" || -z "$lang" ]]; then
-            inferred_lang="$(infer_lang_from_title "$old_title")"
+        # Language label (UND_LABEL for an undefined language; the tag
+        # itself is never changed). A track whose language is undefined but
+        # whose title names another language is left completely alone.
+        resolve_track_language "$lang" "$old_title"
 
-            # Title names another language: do not call it English.
-            if [[ -n "$inferred_lang" && "$inferred_lang" != "English" ]]; then
-                echo "ℹ️ Audio $audio_num: language undefined, title \"$old_title\" says $inferred_lang - leaving it alone"
-                ((audio_num++))
-                continue
-            fi
-
-            und_track=1
-            echo "🌐 Audio $audio_num language undefined - naming it \"$UND_LABEL\" (tag left as und)"
+        if (( TL_FOREIGN )); then
+            echo "ℹ️ Audio $audio_num: language undefined, title \"$old_title\" says $TL_INFERRED - leaving it alone"
+            ((audio_num++))
+            continue
         fi
 
-        if [[ "$und_track" -eq 1 ]]; then
-            language_display="$UND_LABEL"
-        else
-            language_display=$(language_name "$lang")
-        fi
+        language_display="$TL_DISPLAY"
         codec_display=$(audio_codec_display "$codec" "$profile")
         channel_display=$(channel_name "$ch")
 
-        # Commentary detection.
-        #
-        # A commentary title that carries a name (anything left after
-        # removing language, role, codec and channel words) is preserved
-        # so multiple commentary tracks remain distinguishable.
-        # An unnamed commentary is rebuilt as
-        # "<Lang> <Role> Commentary <Codec> <Channels>".
-
-        if is_commentary "$old_title"; then
-            names_probe="${old_title//"$language_display"/}"
-            names_probe="${names_probe//"$codec_display"/}"
-            names_probe="${names_probe//"$channel_display"/}"
-            commentary_name_text="$(commentary_names "$names_probe" 1)"
-
-            if [[ -n "$commentary_name_text" ]]; then
-                # Preserve the original named commentary title.
-                new_title="$old_title"
-            else
-                commentary_text="$(commentary_role_label "$old_title")"
-                new_title="$language_display $commentary_text $codec_display $channel_display"
-            fi
-        else
-            new_title="$language_display $codec_display $channel_display"
-        fi
-
-        # Trim so an empty channel layout doesn't leave a trailing
-        # space (which made the track look "changed" on every run).
-        new_title="$(trim_whitespace "$new_title")"
+        # Same builder as eac3convertsingle.sh, so the two scripts never
+        # rename each other's work. Named commentary keeps its text.
+        new_title=$(build_audio_title "$old_title" "$language_display" "$codec_display" "$channel_display" "${comment_flags[$i]}")
 
         if [[ "$old_title" != "$new_title" ]]; then
             echo "🎧 Audio $audio_num:"
@@ -825,86 +1001,28 @@ for ((i=0;i<${#types[@]};i++)); do
 
         lang="${languages_sub[$subtitle_num]}"
         old_title="$(trim_whitespace "${titles_sub[$subtitle_num]}")"
-        und_track=0
 
-        if [[ "$lang" == "und" || -z "$lang" ]]; then
-            inferred_lang="$(infer_lang_from_title "$old_title")"
+        # Language label (UND_LABEL for an undefined language; the tag
+        # itself is never changed). A track whose language is undefined but
+        # whose title names another language is left completely alone.
+        resolve_track_language "$lang" "$old_title"
 
-            # Title names another language: do not call it English.
-            if [[ -n "$inferred_lang" && "$inferred_lang" != "English" ]]; then
-                echo "ℹ️ Subtitle $subtitle_num: language undefined, title \"$old_title\" says $inferred_lang - leaving it alone"
-                ((subtitle_num++))
-                continue
-            fi
-
-            und_track=1
-            echo "🌐 Subtitle $subtitle_num language undefined - naming it \"$UND_LABEL\" (tag left as und)"
+        if (( TL_FOREIGN )); then
+            echo "ℹ️ Subtitle $subtitle_num: language undefined, title \"$old_title\" says $TL_INFERRED - leaving it alone"
+            ((subtitle_num++))
+            continue
         fi
 
-        if [[ "$und_track" -eq 1 ]]; then
-            language_display="$UND_LABEL"
-        else
-            language_display=$(language_name "$lang")
-        fi
+        language_display="$TL_DISPLAY"
 
         forced="${forced_flags[$i]}"
         hearing="${hearing_flags[$i]}"
 
-        # --------------------------------------------------------
-        # Subtitle title normalization mirrors convertsub 1.2.4.
-        #
-        # Commentary (role words and names are kept):
-        #   English Commentary
-        #   English Director Commentary
-        #   English Director & Cast Commentary
-        #   English Director Commentary - Harold Remis
-        #   English Commentary - Harold Ramis and Judd Apatow
-        #
-        # Normal:
-        #   English
-        #
-        # Forced:
-        #   English (Forced)
-        #
-        # SDH (this script keeps and labels them; convertsub removes them):
-        #   English SDH
-        #
-        # Commentary + SDH:
-        #   English Commentary SDH
-        #
-        # Commentary + Forced:
-        #   English Commentary (Forced)
-        # --------------------------------------------------------
-
-        if is_commentary "$old_title"; then
-            commentary_text="$(commentary_role_label "$old_title")"
-            new_title="$language_display $commentary_text"
-
-            names_probe="${old_title//"$language_display"/}"
-            commentary_name_text="$(commentary_names "$names_probe" 0)"
-
-            if [[ -n "$commentary_name_text" ]]; then
-                new_title+=" - $commentary_name_text"
-            fi
-        else
-            new_title="$language_display"
-        fi
-
-        # Preserve SDH/CC/HI designation.
-        if is_sdh "$old_title" "$hearing"; then
-            new_title+=" SDH"
-        fi
-
-        # Match convertsub forced formatting.
-        if [[ "$forced" == "1" ]]; then
-            new_title+=" (Forced)"
-        fi
-
-        new_title="$(trim_whitespace "$new_title")"
-
-        if [[ -z "$new_title" ]]; then
-            new_title="$language_display"
-        fi
+        # Same builder as convertsub.sh (this script keeps SDH tracks and
+        # labels them " SDH"; convertsub removes them):
+        #   English | English Commentary | English Director Commentary - Name
+        #   English SDH | English (Forced) | English Commentary SDH ...
+        new_title=$(build_subtitle_title "$old_title" "$language_display" "$hearing" "$forced" "${comment_flags[$i]}")
 
         if [[ "$old_title" != "$new_title" ]]; then
             echo "💬 Subtitle $subtitle_num:"
